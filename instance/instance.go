@@ -14,6 +14,7 @@ package instance
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hilli/gothread/backbone"
@@ -71,7 +72,6 @@ import (
 	"github.com/hilli/gothread/thread/discover"
 	"github.com/hilli/gothread/thread/indirect"
 	"github.com/hilli/gothread/thread/key"
-	"github.com/hilli/gothread/thread/link"
 	"github.com/hilli/gothread/thread/linkmetrics"
 	"github.com/hilli/gothread/thread/mesh"
 	"github.com/hilli/gothread/thread/mgmt"
@@ -505,9 +505,23 @@ type Instance struct {
 	srpServer *srp.Server
 
 	// srpClient registers services via SRP.
-	srpClient  *srp.Client
-	srpKeyErr  error
-	srpBinding *SRPBinding
+	srpClient              *srp.Client
+	srpKeyErr              error
+	srpBinding             *SRPBinding
+	datasetWriteErr        error
+	securityFailure        atomic.Pointer[securityFailure]
+	securityFenceRequested atomic.Bool
+	threadAttach           *ThreadAttachAttempt
+	ownedAttachment        *ownedThreadAttachment
+	threadEpoch            uint64
+	attachTimerEpoch       uint64
+	attachTimerCancel      func()
+	pendingOwnedMLE        int
+	mleAdmissionFailed     bool
+	initialMLEFragment     *initialMLEFragment
+	activeMLEFragment      *initialMLEFragment
+	expectedMLE            [2]*ownedMLEResponse
+	ownedControlPeers      [maxOwnedControlPeers]*ownedControlPeer
 
 	// ephemeralKeyMgr manages ephemeral key commissioning sessions.
 	ephemeralKeyMgr *border.EphemeralKeyManager
@@ -896,6 +910,7 @@ func (inst *Instance) wireModules() {
 	inst.neighborTable = routing.NewNeighborTable(inst.routerTable, inst.childTable)
 
 	inst.netif = ip6.NewNetif()
+	inst.netif.SetAddressCallback(inst.handleOwnedAddressChange)
 	inst.udpManager = udp.New()
 	inst.icmpManager = icmp6.New()
 
@@ -911,6 +926,15 @@ func (inst *Instance) wireModules() {
 		NetworkData:  inst, // Instance delegates to netdataLeader
 		MacInfo:      inst, // Instance delegates to mac layer
 		NeighborLookup: func(addr types.ExtAddress) *mle.Neighbor {
+			if inst.ownedAttachment != nil && inst.mleService != nil {
+				parent := inst.mleService.Mle().GetParent()
+				if parent.IsStateValid() && parent.MacAddr == addr {
+					return &parent.Neighbor
+				}
+				if peer := inst.ownedPeerByAddress(addr); peer != nil {
+					return &peer.router.Neighbor
+				}
+			}
 			n := inst.neighborTable.FindNeighborByExtAddress(addr, routing.FilterValid)
 			if n == nil {
 				return nil
@@ -918,6 +942,14 @@ func (inst *Instance) wireModules() {
 			return neighborToMLE(n)
 		},
 	})
+	if inst.entropy != nil {
+		if err := inst.mleService.Dispatcher().SetEntropyReader(nativeEntropyReader{inst: inst}); err != nil {
+			inst.restoreErr = errors.Join(inst.restoreErr, err)
+		}
+	}
+	if err := inst.mleService.Dispatcher().SetSecurityHealth(inst.SecurityError); err != nil {
+		inst.restoreErr = errors.Join(inst.restoreErr, err)
+	}
 
 	// Wire AnnounceHandler's OnSignal callback so that when a newer
 	// Announce is received, the instance switches channel/PAN and
@@ -931,6 +963,26 @@ func (inst *Instance) wireModules() {
 	// parameters and defer heavier sync work via signal+periodic tick.
 	inst.mleService.Mle().SetRoleChangeCallback(func(oldRole, newRole mle.DeviceRole) {
 		inst.notifier.signal(EventThreadRoleChanged)
+		if oldRole == mle.RoleChild && newRole != mle.RoleChild && inst.ownedAttachment != nil {
+			attachment, epoch := inst.ownedAttachment, inst.threadEpoch
+			inst.timers.schedule(0, func() {
+				if inst.ownedAttachment == attachment && inst.threadEpoch == epoch {
+					if inst.threadEnabled {
+						_ = inst.ThreadStop()
+					} else {
+						inst.releaseOwnedAttachment()
+					}
+				}
+			})
+		}
+		if newRole >= mle.RoleRouter && inst.threadAttach != nil {
+			attempt, epoch := inst.threadAttach, inst.threadEpoch
+			inst.timers.schedule(0, func() {
+				if inst.threadAttach == attempt && inst.threadEpoch == epoch {
+					inst.failThreadAttach(goterrors.ErrNotCapable)
+				}
+			})
+		}
 		// Update publisher's router flag — safe because this doesn't
 		// call any Mle method that acquires mu.
 		if inst.netdataPublisher != nil {
@@ -1063,19 +1115,7 @@ func (inst *Instance) wireModules() {
 
 	// SLAAC Manager — generates IPv6 addresses from on-mesh prefixes.
 	{
-		var secretKey [32]byte
-		if inst.stackSettings != nil {
-			if data, err := inst.stackSettings.ReadSlaacIidSecretKey(); err == nil && len(data) == 32 {
-				copy(secretKey[:], data)
-			} else {
-				if inst.entropy != nil {
-					_ = inst.entropy.Fill(secretKey[:])
-				}
-				if inst.stackSettings != nil {
-					_ = inst.stackSettings.WriteSlaacIidSecretKey(secretKey[:])
-				}
-			}
-		}
+		secretKey := inst.readOrCreateSLAACSecret()
 		extAddr := inst.mac.GetExtAddress()
 		iidGen := slaac.NewDefaultIIDGenerator(secretKey, [8]byte(extAddr))
 		inst.slaacManager = slaac.NewManager(iidGen)
@@ -1435,25 +1475,12 @@ func (inst *Instance) wireModules() {
 		if mi.SockPort != mle.UDPPort {
 			return false
 		}
-		// Extract the source extended address and compute link margin
-		// from the MAC-layer metadata attached during RX processing.
-		var srcExt types.ExtAddress
-		var linkMargin uint8
-		if mi.LinkInfo != nil {
-			srcExt = mi.LinkInfo.SrcExtAddr
-			// Compute link margin using the radio's actual receive
-			// sensitivity as the noise floor reference.
-			noiseFloor := inst.subMac.GetNoiseFloor()
-			linkMargin = link.ComputeLinkMargin(noiseFloor, mi.LinkInfo.RSSI)
-		}
-		_ = inst.mleService.HandleReceive(payload, srcExt, mi.PeerAddr, mi.SockAddr, linkMargin)
-		// Schedule attacher timer if the received message advanced the
-		// attach state machine.
-		inst.scheduleAttachTimer()
-		// If the child detected stale network data, send a Data Request.
-		if m := inst.mleService.Mle(); m.IsDataRequestPending() && m.IsChild() {
-			m.SetDataRequestPending(false)
-			_ = inst.mleService.ChildHandlers.SendDataRequest()
+		if inst.threadAttach != nil || inst.ownedAttachment != nil {
+			if mi.PeerPort == mle.UDPPort {
+				inst.queueOwnedMLE(payload, mi)
+			}
+		} else {
+			inst.handleMLEReceive(payload, *mi)
 		}
 		return true
 	})
@@ -1534,6 +1561,9 @@ func (inst *Instance) wireModules() {
 		return true
 	})
 	_ = inst.udpManager.AddReceiver(srpReceiver)
+	inst.wireOwnedAttachHandlers()
+	inst.wireOwnedNetworkDataHandlers()
+	inst.wireOwnedChildControlHandlers()
 
 	// Push initial MAC keys to the SubMac/radio.
 	inst.updateMacKeys()
@@ -1546,6 +1576,9 @@ func (inst *Instance) Start() error {
 	defer inst.runningMu.Unlock()
 	if inst.running {
 		return errAlreadyRunning
+	}
+	if err := inst.SecurityError(); err != nil {
+		return err
 	}
 	if err := inst.PersistenceError(); err != nil {
 		return err
@@ -1641,6 +1674,13 @@ func (inst *Instance) IsIfConfigUp() bool { return inst.ifConfigUp }
 // interface must be up (IfConfigUp) first. This is the equivalent of
 // OpenThread's otThreadSetEnabled(true).
 func (inst *Instance) ThreadStart() error {
+	return inst.startThread(nil)
+}
+
+func (inst *Instance) startThread(challenge *mle.Challenge) error {
+	if err := inst.SecurityError(); err != nil {
+		return err
+	}
 	if err := inst.PersistenceError(); err != nil {
 		return err
 	}
@@ -1663,9 +1703,16 @@ func (inst *Instance) ThreadStart() error {
 		return err
 	}
 	// Kick off the attach state machine.
-	if err := inst.mleService.Attacher.Start(mle.AttachAnyPartition); err != nil {
-		return errors.Join(err, m.Disable())
+	var attachErr error
+	if challenge == nil {
+		attachErr = inst.mleService.Attacher.Start(mle.AttachAnyPartition)
+	} else {
+		attachErr = inst.mleService.Attacher.StartWithChallenge(mle.AttachAnyPartition, *challenge)
 	}
+	if attachErr != nil {
+		return errors.Join(attachErr, m.Disable())
+	}
+	inst.threadEpoch++
 	inst.threadEnabled = true
 	inst.scheduleAttachTimer()
 	return nil
@@ -1725,11 +1772,20 @@ func (inst *Instance) ThreadStop() error {
 	if !inst.threadEnabled {
 		return errAlready
 	}
+	inst.finishThreadAttach(&ThreadAttachResult{Err: goterrors.ErrInvalidState})
+	inst.threadEpoch++
+	inst.attachTimerEpoch++
+	if inst.attachTimerCancel != nil {
+		inst.attachTimerCancel()
+		inst.attachTimerCancel = nil
+	}
+	inst.mleService.Attacher.NextTimerDelay = 0
 	if inst.srpBinding != nil {
 		inst.srpBinding.close(goterrors.ErrInvalidState)
 	}
 	m := inst.mleService.Mle()
 	_ = m.Disable()
+	inst.releaseOwnedAttachment()
 	inst.abortFragmentedTraffic()
 	inst.threadEnabled = false
 	return nil
@@ -1739,6 +1795,7 @@ func (inst *Instance) ThreadStop() error {
 func (inst *Instance) IsThreadRunning() bool { return inst.threadEnabled }
 
 func (inst *Instance) abortFragmentedTraffic() {
+	inst.retireInitialMLEFragment()
 	if inst.forwarder != nil {
 		inst.forwarder.AbortFragments()
 	}
@@ -2175,6 +2232,15 @@ func (inst *Instance) RLOC16() uint16 { return inst.rloc16 }
 // scheduleAttachTimer schedules a self-re-arming timer for the MLE
 // Attacher state machine.
 func (inst *Instance) scheduleAttachTimer() {
+	inst.attachTimerEpoch++
+	epoch := inst.attachTimerEpoch
+	if inst.attachTimerCancel != nil {
+		inst.attachTimerCancel()
+		inst.attachTimerCancel = nil
+	}
+	if !inst.threadEnabled {
+		return
+	}
 	a := inst.mleService.Attacher
 	if a.NextTimerDelay > 0 {
 		// Enable fast polling during attach.
@@ -2182,8 +2248,23 @@ func (inst *Instance) scheduleAttachTimer() {
 			inst.dataPollSender.SetAttachMode(true)
 		}
 		delay := a.NextTimerDelay
-		inst.timers.schedule(delay, func() {
-			_ = a.HandleTimer()
+		inst.attachTimerCancel = inst.timers.scheduleWithCancel(delay, func() {
+			if inst.attachTimerEpoch != epoch || !inst.threadEnabled {
+				return
+			}
+			inst.attachTimerCancel = nil
+			if err := inst.SecurityError(); err != nil {
+				inst.failThreadAttach(err)
+				return
+			}
+			if err := a.HandleTimer(); err != nil {
+				if inst.threadAttach != nil {
+					inst.failThreadAttach(err)
+				} else {
+					log.Warn(log.RegionMle, "Attach timer failed: %v", err)
+				}
+				return
+			}
 			inst.syncParentAddress()
 			inst.scheduleAttachTimer() // re-arm if needed
 		})
@@ -2327,6 +2408,16 @@ func (inst *Instance) startPeriodicTick() {
 // handlePeriodicTick is called once per second from the timer scheduler.
 // It drives all time-based state machines and then re-arms itself.
 func (inst *Instance) handlePeriodicTick() {
+	if inst.SecurityError() != nil {
+		inst.processSecurityFence()
+		inst.startPeriodicTick()
+		return
+	}
+	if inst.threadAttach != nil || inst.ownedAttachment != nil {
+		if err := inst.validateOwnedProfile(); err != nil {
+			inst.failThreadAttach(err)
+		}
+	}
 	now := time.Now()
 
 	// Router ID reuse delay counters.
@@ -2619,6 +2710,17 @@ func (inst *Instance) sendLinkRequestToRouter(r *routing.Router) {
 // and processes tasks, timers, and notifier events cooperatively.
 func (inst *Instance) eventLoop(stop <-chan struct{}, done chan struct{}) {
 	defer func() {
+		if (inst.threadAttach != nil || inst.ownedAttachment != nil) && inst.threadEnabled {
+			_ = inst.ThreadStop()
+		}
+		inst.finishThreadAttach(&ThreadAttachResult{Err: goterrors.ErrInvalidState})
+		inst.threadEpoch++
+		inst.attachTimerEpoch++
+		if inst.attachTimerCancel != nil {
+			inst.attachTimerCancel()
+			inst.attachTimerCancel = nil
+		}
+		inst.releaseOwnedAttachment()
 		if inst.srpBinding != nil {
 			inst.srpBinding.close(goterrors.ErrInvalidState)
 		}
@@ -2636,6 +2738,7 @@ func (inst *Instance) eventLoop(stop <-chan struct{}, done chan struct{}) {
 	inst.startPeriodicTick()
 
 	for {
+		inst.processSecurityFence()
 		select {
 		case <-stop:
 			inst.drainTasks()
@@ -2658,6 +2761,7 @@ func (inst *Instance) eventLoop(stop <-chan struct{}, done chan struct{}) {
 
 		case fn := <-inst.taskCh:
 			fn()
+			inst.processSecurityFence()
 			select {
 			case <-stop:
 				inst.drainTasks()
@@ -2672,6 +2776,7 @@ func (inst *Instance) eventLoop(stop <-chan struct{}, done chan struct{}) {
 
 		case <-timerCh:
 			inst.timers.processExpired()
+			inst.processSecurityFence()
 			inst.notifier.process()
 			inst.stackNotifier.Process()
 		}

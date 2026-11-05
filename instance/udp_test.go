@@ -695,7 +695,7 @@ func TestUDPRealRXBoundedBorrowedCopiesAndClose(t *testing.T) {
 	meta := mesh.BuildUDPMetadata(info.PeerAddr, info.SockAddr, info.PeerPort, info.SockPort, 42)
 	meta.SrcExtAddr, meta.DstExtAddr = udpPeerExt, srcExt
 	meta.SecurityEnabled = true
-	meta.Security = mesh.SecurityMaterial{Key: capturedKey, KeyIdMode: 1}
+	meta.Security = mesh.SecurityMaterial{Key: capturedKey, KeyIdMode: 1, KeyId: 1}
 	message := mesh.NewTxMessageWithMetadata([]byte{4, 5, 6}, 0x0400, 0x0800, meta)
 	wire, err := mesh.BuildTxFrame(message, 1)
 	if err != nil {

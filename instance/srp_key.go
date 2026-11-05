@@ -13,22 +13,15 @@ import (
 	csettings "github.com/hilli/gothread/common/settings"
 	"github.com/hilli/gothread/crypto/ecdsa"
 	goterrors "github.com/hilli/gothread/errors"
-	"github.com/hilli/gothread/platform"
 )
-
-type platformEntropyReader struct{ entropy platform.Entropy }
-
-func (r platformEntropyReader) Read(data []byte) (int, error) {
-	if err := r.entropy.Fill(data); err != nil {
-		return 0, err
-	}
-	return len(data), nil
-}
 
 // One versioned record occupies the already established SRP signing-key slot.
 // Atomicity, durability, access control, and entropy quality are backend
 // preconditions. Never log record bytes or regenerate an invalid record.
 func (inst *Instance) loadSRPKey() (*ecdsa.KeyPair, error) {
+	if err := inst.SecurityError(); err != nil {
+		return nil, err
+	}
 	if inst.stackSettings == nil || inst.entropy == nil {
 		return nil, goterrors.ErrInvalidState
 	}
@@ -50,7 +43,7 @@ func (inst *Instance) loadSRPKey() (*ecdsa.KeyPair, error) {
 	if !errors.Is(err, csettings.ErrNotFound) {
 		return nil, fmt.Errorf("instance: read SRP key: %w", err)
 	}
-	key, err := ecdsa.GenerateKeyPairWithReader(platformEntropyReader{inst.entropy})
+	key, err := ecdsa.GenerateKeyPairWithReader(nativeEntropyReader{inst: inst})
 	if err != nil {
 		return nil, fmt.Errorf("instance: create SRP key: %w", err)
 	}

@@ -1072,6 +1072,106 @@ and every SIG0 signature use the supplied Entropy reader without global RNG
 replacement. MAC/MLE durable counter reservation remains independent/unchanged.
 See the numeric namespace compatibility warning at the top of this document.
 
+## 11. Experimental owned Thread attachment
+
+The follow-on native hooks add strict page-zero operational-dataset validation,
+owned dataset-only reads/staging and a bounded actual attach operation:
+
+Operational Channel Mask conversion uses Thread's MSB-first wire bit numbering:
+native channels11..26 `0x07fff800` encode as entry `00 04 00 1f ff e0`.
+This corrects the former helper bit-order bug; reading does not rewrite stored
+TLV bytes or silently accept/migrate the former malformed encoding. A strict
+candidate with that old encoding fails validation and requires an explicit
+owner-reviewed recovery decision.
+
+```go
+func (inst *Instance) ValidateOperationalDataset(data []byte, kind meshcop.DatasetType) error
+func (inst *Instance) ReadOperationalDatasets() (OperationalDatasetSnapshot, error)
+func (inst *Instance) StageOperationalDatasets(active, pending DatasetRecord) error
+func (inst *Instance) BeginThreadAttach(timeout time.Duration) (*ThreadAttachAttempt, error)
+func (inst *Instance) BeginThreadAttachWithConfig(config ThreadAttachConfig) (*ThreadAttachAttempt, error)
+func (attempt *ThreadAttachAttempt) Cancel() error
+func (attempt *ThreadAttachAttempt) Result() <-chan ThreadAttachResult
+func (inst *Instance) SecurityError() error
+```
+
+These are **experimental source, not a hardware/whole-node qualification**.
+Mutations are loop-only/external `Do`; read the capacity-one terminal result
+outside the loop. Nil admission is not attachment. The result requires actual
+authenticated MLE response provenance and coherent assigned child RLOC,
+parent and copied addresses. Requested mode/EID alone cannot manufacture it.
+
+Owned normal MLE uses HopLimit255 and inner EncMIC32 without outer MAC
+encryption, as distinct from application UDP64/MAC-secured data. During an
+owned fresh Parent Request only, a bounded candidate key may be derived from
+the full inner32-bit sequence; authentication, current tuple/challenge/state
+and selected dataset must succeed before a larger sequence is durably adopted.
+Known-neighbor steady-state constraints are unchanged. Thread MAC Mode1 wire
+indices are1..128 (`(sequence&0x7f)+1`), never a full-sequence discovery source;
+the former zero-based wire mapping is not accepted as a compatibility fallback.
+
+Initial ParentResponse and selected-parent ChildIDResponse exchanges share one
+MAC-unsecured quarantine in the existing four-context/2560-byte pool, never
+arbitrary UDP. Before parent selection, only an actual extended MAC source under
+the current dataset/PAN/channel/local unicast destination may supply an
+UNAUTHENTICATED candidate while an owned fresh Parent Request is outstanding.
+FRAG1 must reconstruct link-local19788/Hop255/inner-security headers; complete
+UDP checksum/MLE MIC/fresh Response challenge/required TLVs/current generation
+precede parent or durable sequence adoption. Source/PAN/header alone never makes
+a neighbor. Selected-parent CID additionally binds its authenticated parent,
+sequence and replay floor; no Challenge TLV is invented for ChildIDResponse.
+Missing FRAG1 is dropped; duplicates cannot extend fixed expiry; queued
+authentication remains fenced by the same candidate and attach generation.
+Unrestricted post-attach unsecured fragments and the separate Announce MAC
+Mode2 path are not qualified by these exceptions.
+
+The FTD-child profile currently returns `ErrNotCapable` before admission.
+Its router-control draft is not a qualified profile; the existing awake MTD
+profile remains separate.
+
+Attached owned MTDs may reassemble a fragmented DataResponse or
+ChildUpdateResponse only for an actually admitted request to their current
+authenticated parent. Each request type has one five-second admission window;
+both share the same single fragment quarantine above, not additional pools.
+Peer tuple, dataset identity, epoch, sequence and replay floor are captured;
+the authenticated command and any actual Child Update challenge must match
+the current request before progress. Unsolicited/expired fragments, other
+ports/peers, and FTD link responses are not admitted by this exception.
+
+The original owned profile is `ThreadAttachAwakeMTD`. Explicit
+`ThreadAttachAwakeFTDChild` selects awake full-function/full-network-data child
+behavior with RouterEligible=false, real received Network Data and optional
+validated parent Route64. It does not enable router/leader, Commissioner or BBR
+server functionality. Changing mode/eligibility/role invalidates that profile.
+
+Both require the configured proper entropy provider to implement
+`platform.EntropyHealth` (`Fill([]byte) error` plus readonly/nonblocking
+latched `Err() error`). Missing guard fails before native admission.
+Entropy/health errors remain latched and distinct from persistence failures.
+Checked MLE challenge reads commit only a complete successful temporary;
+native callers propagate errors, not partial/zero challenge success.
+Legacy void challenge generation fail-stops on entropy failure.
+Already radio-owned frames cannot be retracted after a later health failure.
+
+App supplies a qualified random nonreserved mesh-local EID through the actual
+Netif assignment API under the validated selected dataset prefix. No EID/OMR is
+fabricated from a RLOC/EUI. Caller owns removing/reassigning its old-prefix EID;
+the first profile makes no stable-IP-across-boots claim. The actual RLOC is
+assigned only by authenticated Child ID completion.
+
+Stage validates both records, stops traffic and disables the interface after
+TX quiescence, then performs **independent, nontransactional** dataset writes.
+App re-enables the interface before Begin. Stage does not yet apply runtime
+prefix/key/PAN; use the validated staged dataset's prefix for the caller EID,
+not the old runtime prefix. Pending checkpoint delay is normalized at a process
+clock observation, not trusted elapsed time across reboot.
+The parent application owns dataset-only durable failsafe intent/recovery;
+never roll back MAC/MLE high-waters, key sequence/exhaustion/error latches or
+SRP signing identity. Ambiguous writes require fresh validated recovery.
+
+Site-group/automatic-MLR integration, remote DNS/BBR reachability, physical
+entropy/flash/RF and the internal-memory peak remain separate gates.
+
 ## Further Reading
 
 - Full godoc: `go doc github.com/hilli/gothread/...`
