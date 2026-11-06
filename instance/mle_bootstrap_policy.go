@@ -25,6 +25,11 @@ func (inst *Instance) allowOwnedInitialKeyCandidate(source types.ExtAddress, sou
 func (inst *Instance) validateOwnedAttachMessage(info *mle.RxInfo) error {
 	attempt := inst.threadAttach
 	if attempt == nil {
+		if attachment := inst.ownedAttachment; attachment != nil {
+			if !info.IsSecured && !ownedStatelessDiscovery(info) {
+				return goterrors.ErrDrop
+			}
+		}
 		if candidate := inst.activeMLEFragment; candidate != nil && candidate.expected != nil {
 			slot := expectedMLESlot(info.Command)
 			if slot < 0 {

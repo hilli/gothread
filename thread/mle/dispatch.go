@@ -308,8 +308,17 @@ func (d *Dispatcher) resolveKey(keySequence uint32) ([16]byte, error) {
 func (d *Dispatcher) validateFrameCounter(rxInfo *RxInfo) error {
 	n := rxInfo.Neighbor
 
-	// The frame counter must be greater than what we've previously seen.
-	if rxInfo.KeySequence == d.keyMgr.GetCurrentKeySequence() {
+	parent := d.mle.GetParent()
+	sameKey := rxInfo.KeySequence == d.keyMgr.GetCurrentKeySequence()
+	if d.mle.IsChild() && n == &parent.Neighbor {
+		if rxInfo.KeySequence < n.KeySequence {
+			return fmt.Errorf("mle: parent key sequence replay: got %d, last seen %d", rxInfo.KeySequence, n.KeySequence)
+		}
+		// The actual parent's replay baseline cannot follow another router's
+		// global rotation. Other neighbor paths retain their existing policy.
+		sameKey = rxInfo.KeySequence == n.KeySequence
+	}
+	if sameKey {
 		if rxInfo.FrameCounter <= n.Counters.MleFrameCounter {
 			return fmt.Errorf("mle: frame counter replay: got %d, last seen %d",
 				rxInfo.FrameCounter, n.Counters.MleFrameCounter)
@@ -334,6 +343,9 @@ func (d *Dispatcher) processKeySequence(rxInfo *RxInfo) {
 
 	// Update the neighbor's MLE frame counter.
 	rxInfo.Neighbor.Counters.MleFrameCounter = rxInfo.FrameCounter
+	if d.mle.IsChild() && rxInfo.Neighbor == &d.mle.GetParent().Neighbor {
+		rxInfo.Neighbor.KeySequence = rxInfo.KeySequence
+	}
 
 	// Classify the message to decide whether to advance key sequence.
 	msgClass := classifyMessage(rxInfo.Command)

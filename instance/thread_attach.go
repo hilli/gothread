@@ -480,6 +480,13 @@ func (inst *Instance) handleMLEReceive(payload []byte, metadata ip6.MessageInfo)
 		}
 		return
 	}
+	if inst.ownedAttachment != nil && unsecuredDiscoveryPayload(payload) {
+		return // Stateless discovery cannot drive parent observation or follow-on security work.
+	}
+	if err := inst.observeAuthenticatedParent(payload, identity); err != nil {
+		inst.failThreadAttach(err)
+		return
+	}
 	inst.scheduleAttachTimer()
 	if m := inst.mleService.Mle(); m.IsDataRequestPending() && m.IsChild() {
 		m.SetDataRequestPending(false)

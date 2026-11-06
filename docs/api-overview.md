@@ -1110,6 +1110,14 @@ Known-neighbor steady-state constraints are unchanged. Thread MAC Mode1 wire
 indices are1..128 (`(sequence&0x7f)+1`), never a full-sequence discovery source;
 the former zero-based wire mapping is not accepted as a compatibility fallback.
 
+Stateful MLE control remains inner-authenticated for the entire owned attached
+lifetime, not only during bootstrap or reassembly. SuiteNone is isolated to
+single-Discovery-TLV DiscoveryRequest/DiscoveryResponse handling; it cannot
+drive parent observation or follow-on security work. Parent sequence/replay
+state follows that actual parent's authenticated messages, never an unrelated
+router's global key advance. A legitimate parent rotation retires old
+response windows/candidates before a new request captures its parent key.
+
 Initial ParentResponse and selected-parent ChildIDResponse exchanges share one
 MAC-unsecured quarantine in the existing four-context/2560-byte pool, never
 arbitrary UDP. Before parent selection, only an actual extended MAC source under
