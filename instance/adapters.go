@@ -525,6 +525,9 @@ var _ supervision.Timer = (*realTimer)(nil)
 // frame with 6LoWPAN-compressed headers; otherwise it copies the raw
 // payload directly (legacy behavior). Returns true if a frame was provided.
 func (inst *Instance) HandleFrameRequest(frame *radio.Frame) bool {
+	if inst.SecurityError() != nil {
+		return false
+	}
 	if inst.forwarder == nil {
 		return false
 	}
@@ -596,17 +599,23 @@ func (inst *Instance) HandleSentFrame(frame *radio.Frame, err error) {
 // current datagram for delayed radio submission/retry, not a future owner.
 func (inst *Instance) FrameTransmissionValidator() func() error {
 	msg := inst.pendingTxMsg
-	if msg == nil || msg.ValidateFrame == nil {
+	if msg == nil {
 		return nil
 	}
 	validate := msg.ValidateFrame
+	hadMetadata := msg.Metadata != nil
 	return func() error {
-		if msg.Metadata == nil {
+		if err := inst.SecurityError(); err != nil {
+			return err
+		}
+		if hadMetadata && msg.Metadata == nil {
 			return goterrors.ErrAbort // The forwarder retired this owner.
 		}
-		if err := validate(); err != nil {
-			log.Warn(log.RegionMesh, "Retire delayed outbound frame after admission change: %v", err)
-			return err
+		if validate != nil {
+			if err := validate(); err != nil {
+				log.Warn(log.RegionMesh, "Retire delayed outbound frame after admission change: %v", err)
+				return err
+			}
 		}
 		return nil
 	}
@@ -624,6 +633,9 @@ func (inst *Instance) scheduleNextDirectFrame() {
 // It processes the raw PSDU through the mesh forwarder, 6LoWPAN
 // decompression, and UDP demultiplexing pipeline.
 func (inst *Instance) HandleReceivedFrame(frame *radio.Frame) {
+	if inst.SecurityError() != nil {
+		return
+	}
 	if inst.forwarder == nil || frame == nil || len(frame.PSDU) == 0 {
 		return
 	}
@@ -668,9 +680,12 @@ func (inst *Instance) HandleReceivedFrame(frame *radio.Frame) {
 		} else if parent := inst.mleService.Mle().GetParent(); parent.IsStateValid() &&
 			parent.RLOC16 == uint16(macAddrs.SrcShort) {
 			scope.Source = parent.MacAddr
+		} else if attempt := inst.threadAttach; attempt != nil && attempt.parentAuthenticated &&
+			attempt.parentRLOC == uint16(macAddrs.SrcShort) {
+			scope.Source = attempt.parentExt
 		}
 	}
-	if macAddrs.DstExtAddr == (types.ExtAddress{}) && destinationShort &&
+	if macAddrs.DstExtAddr == (types.ExtAddress{}) && destinationShort && uint16(macAddrs.DstShort) < 0xfffe &&
 		macAddrs.DstShort == inst.subMac.GetShortAddress() {
 		scope.Destination = inst.subMac.GetExtAddress()
 	}
@@ -700,14 +715,27 @@ func (inst *Instance) HandleReceivedFrame(frame *radio.Frame) {
 		framer := mesh.NewFramer()
 		if fctx, offset, err := framer.ParseFrameHeader(frame.PSDU); err == nil {
 			scope.PanID = fctx.PanId
+			if attempt := inst.threadAttach; attempt != nil &&
+				(fctx.PanId != uint16(attempt.pan) || frame.Channel != attempt.channel) {
+				inst.forwarder.RecordReceiveError(false)
+				return
+			}
 			if fctx.SecurityEnabled {
+				if fctx.Security.KeyIdMode == 1 && (fctx.Security.KeyId == 0 || fctx.Security.KeyId > 128) {
+					inst.forwarder.RecordReceiveError(false)
+					return
+				}
 				// Look up the decryption key from the key manager.
 				curKey := [16]byte(inst.keyManager.GetCurrentMacKey())
 				if curKey != [16]byte{} {
-					if decrypted, err := mesh.DecryptFramePayload(frame.PSDU, offset, fctx, curKey, scope.Source); err == nil {
-						macPayload = decrypted
-						info.LinkSecurity = true
-					} else if seq := inst.keyManager.GetCurrentKeySequence(); seq > 0 {
+					if fctx.Security.KeyIdMode != 1 || fctx.Security.KeyId == inst.keyManager.GetMacKeyId() {
+						if decrypted, err := mesh.DecryptFramePayload(frame.PSDU, offset, fctx, curKey, scope.Source); err == nil {
+							macPayload = decrypted
+							info.LinkSecurity = true
+						}
+					}
+					if seq := inst.keyManager.GetCurrentKeySequence(); macPayload == nil && seq > 0 &&
+						(fctx.Security.KeyIdMode != 1 || fctx.Security.KeyId == uint8((seq-1)&0x7f)+1) {
 						// During key rotation a neighbor may still send with the previous key sequence.
 						prevKey := [16]byte(inst.keyManager.GetTemporaryMacKey(seq - 1))
 						if decrypted, err := mesh.DecryptFramePayload(frame.PSDU, offset, fctx, prevKey, scope.Source); err == nil {
@@ -725,6 +753,9 @@ func (inst *Instance) HandleReceivedFrame(frame *radio.Frame) {
 			if macPayload == nil && offset < len(frame.PSDU) {
 				macPayload = frame.PSDU[offset:]
 			}
+		} else if inst.threadAttach != nil || inst.ownedAttachment != nil {
+			inst.forwarder.RecordReceiveError(false)
+			return // Owned native profiles never use a malformed-MAC plaintext fallback.
 		} else if p, err := mf.GetPayload(); err == nil && len(p) > 0 {
 			macPayload = p
 		}
@@ -749,9 +780,21 @@ func (inst *Instance) HandleReceivedFrame(frame *radio.Frame) {
 	// FRAG1 expands into ORIGINAL IPv6 coordinates before reassembly. FRAGN
 	// already uses those coordinates and must never be treated as IPHC.
 	var packet []byte
+	var quarantine *initialMLEFragment
 	if lowpan.IsFragment(payload) {
+		if !scope.Secured && (sourceShort || macAddrs.SrcExtAddr == (types.ExtAddress{}) ||
+			destinationShort && uint16(macAddrs.DstShort) >= 0xfffe) {
+			inst.forwarder.RecordReceiveError(true)
+			return // No short-source guessing or broadcast-local alias for an unsecured candidate.
+		}
 		fh, consumed, err := lowpan.ParseFragmentHeader(payload)
-		if err != nil || !scope.Secured || scope.Source == ([8]byte{}) || scope.Destination == ([8]byte{}) {
+		if err != nil || scope.Source == ([8]byte{}) || scope.Destination == ([8]byte{}) {
+			if err != nil && !scope.Secured && len(payload) >= 4 {
+				if candidate := inst.initialMLEFragment; candidate != nil && candidate.key.Scope == scope &&
+					candidate.key.Tag == encoding.BigEndianReadUint16(payload[2:4]) {
+					inst.retireInitialMLEFragment()
+				}
+			}
 			if err != nil && scope.Secured && len(payload) >= 4 {
 				inst.forwarder.RejectFragment(mesh.FragmentKey{
 					Scope: scope, Tag: encoding.BigEndianReadUint16(payload[2:4]),
@@ -768,12 +811,31 @@ func (inst *Instance) HandleReceivedFrame(frame *radio.Frame) {
 			fragPayload, err = lowpan.DecompressDatagram(fragPayload, macAddrs, fh.DatagramSize)
 			if err != nil {
 				inst.forwarder.RejectFragment(key)
+				if candidate := inst.initialMLEFragment; candidate != nil && candidate.key == key {
+					inst.retireInitialMLEFragment()
+				}
 				return
 			}
 		}
+		if !scope.Secured && !inst.admitInitialMLEFragment(key, fh.IsFirst, fragPayload) {
+			inst.forwarder.RecordReceiveError(true)
+			return
+		}
 		packet, err = inst.forwarder.HandleScopedFragment(key, fh.DatagramOffset, fragPayload)
+		if !scope.Secured && err != nil {
+			inst.retireInitialMLEFragment()
+		}
 		if err != nil || packet == nil {
 			return
+		}
+		if !scope.Secured {
+			if !inst.initialMLEEnvelope(packet, fh.DatagramSize, key) {
+				inst.retireInitialMLEFragment()
+				inst.forwarder.RecordReceiveError(true)
+				return
+			}
+			quarantine = inst.initialMLEFragment
+			quarantine.complete = true
 		}
 	} else {
 		if !lowpan.IsLowpanHc(payload) && payload[0] != lowpan.IPv6Dispatch {
@@ -787,6 +849,9 @@ func (inst *Instance) HandleReceivedFrame(frame *radio.Frame) {
 		}
 	}
 	inst.dispatchIPv6Packet(packet, macAddrs, info, scope.Source)
+	if quarantine != nil && inst.initialMLEFragment == quarantine && !quarantine.queued {
+		inst.retireInitialMLEFragment() // Checksum/UDP admission failed before the owned MLE task.
+	}
 }
 
 func (inst *Instance) dispatchIPv6Packet(packet []byte, macAddrs lowpan.AddressContext, info *mesh.ReceivedFrameInfo, sourceIdentity [8]byte) {
@@ -896,6 +961,9 @@ func (inst *Instance) handleDataPoll(macAddrs lowpan.AddressContext) {
 // RLOC, the destination RLOC16 is extracted from the address; otherwise the
 // message is sent as a broadcast.
 func (inst *Instance) SendMLE(msg []byte, dst ip6.Address) error {
+	if inst.threadAttach != nil || inst.ownedAttachment != nil {
+		return inst.sendOwnedMLE(msg, dst)
+	}
 	if inst.forwarder == nil {
 		return nil
 	}
@@ -1019,6 +1087,9 @@ func (inst *Instance) IncrementMleFrameCounter() {
 
 // AllocateMleFrameCounter reserves and consumes a counter before MLE encryption.
 func (inst *Instance) AllocateMleFrameCounter() (uint32, error) {
+	if err := inst.SecurityError(); err != nil {
+		return 0, err
+	}
 	if err := inst.PersistenceError(); err != nil {
 		return 0, err
 	}
@@ -1068,6 +1139,9 @@ func (inst *Instance) SetCurrentKeySequence(seq uint32, flags threadkey.SeqUpdat
 
 // FindRouterByRLOC16 looks up a router by RLOC16 and converts to MLE type.
 func (inst *Instance) FindRouterByRLOC16(rloc16 uint16) *mle.Router {
+	if peer := inst.ownedPeerByRLOC(rloc16); peer != nil {
+		return &peer.router
+	}
 	r := inst.routerTable.FindRouterByRLOC16(rloc16)
 	return routerToMLE(r)
 }
@@ -1176,6 +1250,9 @@ func (inst *Instance) UpdateRouterOnFtdChild(sequence uint8, mask mle.RouterIDSe
 
 // FindRouterByID looks up a router by ID and converts to MLE type.
 func (inst *Instance) FindRouterByID(routerID uint8) *mle.Router {
+	if peer := inst.ownedPeerByRLOC(uint16(routerID) << 10); peer != nil {
+		return &peer.router
+	}
 	r := inst.routerTable.FindRouterByID(routerID)
 	return routerToMLE(r)
 }
@@ -1352,6 +1429,9 @@ func (inst *Instance) postTask(fn func()) {
 // Without this notification the MAC stays idle — it uses a push model
 // and only starts TX when explicitly told via RequestDirect/IndirectFrameTransmission.
 func (inst *Instance) sendViaForwarder(msg *mesh.TxMessage) error {
+	if err := inst.SecurityError(); err != nil {
+		return err
+	}
 	if err := inst.PersistenceError(); err != nil {
 		return err
 	}

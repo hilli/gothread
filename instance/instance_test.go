@@ -1317,8 +1317,8 @@ func TestSetCurrentKeySequence_UpdatesMacKeys(t *testing.T) {
 	}
 
 	// Verify MAC key ID matches.
-	if inst.keyManager.GetMacKeyId() != 5 {
-		t.Errorf("MAC key ID: got %d, want 5", inst.keyManager.GetMacKeyId())
+	if inst.keyManager.GetMacKeyId() != 6 {
+		t.Errorf("MAC key ID: got %d, want 6", inst.keyManager.GetMacKeyId())
 	}
 }
 

@@ -241,7 +241,7 @@ type srpBindingIO struct{ binding *SRPBinding }
 // Read supplies only the configured platform entropy to SIG(0).
 func (adapter srpBindingIO) Read(data []byte) (int, error) {
 	b := adapter.binding
-	n, err := (platformEntropyReader{b.inst.entropy}).Read(data)
+	n, err := (nativeEntropyReader{inst: b.inst}).Read(data)
 	if err != nil {
 		b.entropyErr = err
 	}

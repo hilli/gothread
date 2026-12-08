@@ -77,6 +77,15 @@ type Entropy interface {
 	Fill(buf []byte) error
 }
 
+// EntropyHealth is required by new qualified native Thread profiles. Err is a
+// readonly, nonblocking latched health observation (for example an atomic DRBG
+// error). It must not acquire stack/MAC locks, perform I/O or invoke app work.
+// Fill must never clear Err or replace a failed generator during its lifetime.
+type EntropyHealth interface {
+	Entropy
+	Err() error
+}
+
 // --------------------------------------------------------------------------
 // Settings — non-volatile storage (settings.h)
 // --------------------------------------------------------------------------

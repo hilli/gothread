@@ -54,6 +54,9 @@ func (inst *Instance) SendUDP(payload []byte, info ip6.MessageInfo) error {
 // prepareUDPMessage qualifies the exact tuple/route without submitting frames
 // or reserving counters. The SRP binding uses it before socket/key side effects.
 func (inst *Instance) prepareUDPMessage(payload []byte, info ip6.MessageInfo) (*mesh.TxMessage, error) {
+	if err := inst.SecurityError(); err != nil {
+		return nil, err
+	}
 	if err := inst.PersistenceError(); err != nil {
 		return nil, err
 	}

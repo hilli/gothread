@@ -558,7 +558,7 @@ func TestStandardFragmentedMalformedAuthenticatedFrames(t *testing.T) {
 				ctx := &mesh.FrameContext{
 					SrcExtAddr: fragmentSource, DstExtAddr: udpPeerExt, PanId: 0xface,
 					SecurityEnabled: true,
-					Security:        mesh.SecurityMaterial{Key: dst.macKey, KeyIdMode: 1, FrameCounter: counter},
+					Security:        mesh.SecurityMaterial{Key: dst.macKey, KeyIdMode: 1, KeyId: 1, FrameCounter: counter},
 				}
 				psdu, err := mesh.NewFramer().BuildDataFrame(ctx, data)
 				if err != nil {
@@ -609,7 +609,7 @@ func finishLiteralRFCFixture(t *testing.T, dst *fragmentEndpoint, first []byte) 
 		ctx := &mesh.FrameContext{
 			SrcExtAddr: fragmentSource, DstExtAddr: udpPeerExt, PanId: 0xface,
 			SecurityEnabled: true,
-			Security:        mesh.SecurityMaterial{Key: dst.macKey, KeyIdMode: 1, FrameCounter: counter},
+			Security:        mesh.SecurityMaterial{Key: dst.macKey, KeyIdMode: 1, KeyId: 1, FrameCounter: counter},
 		}
 		frame, err := mesh.NewFramer().BuildDataFrame(ctx, adaptation)
 		if err != nil {

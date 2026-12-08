@@ -38,7 +38,7 @@ func TestStandardFragmentedShortMACSourceZeroIdentity(t *testing.T) {
 			SrcShortAddr: 0, DstShortAddr: 0x0800,
 			SrcExtAddr: fragmentSource, DstExtAddr: udpPeerExt,
 			UseSrcShort: true, UseDstShort: true, PanId: 0xface, SecurityEnabled: true,
-			Security: mesh.SecurityMaterial{Key: dst.macKey, KeyIdMode: 1, FrameCounter: uint32(80 + i)},
+			Security: mesh.SecurityMaterial{Key: dst.macKey, KeyIdMode: 1, KeyId: 1, FrameCounter: uint32(80 + i)},
 		}
 		psdu, err := mesh.NewFramer().BuildDataFrame(ctx, data)
 		if err != nil {

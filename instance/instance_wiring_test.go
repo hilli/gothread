@@ -3156,7 +3156,7 @@ func TestFullRxPath_FragmentReassembly_ToSocket(t *testing.T) {
 			SecurityEnabled: true, SequenceNumber: uint8(i),
 			Security: mesh.SecurityMaterial{
 				Key:       [16]byte(inst.keyManager.GetCurrentMacKey()),
-				KeyIdMode: 1, FrameCounter: uint32(i),
+				KeyIdMode: 1, KeyId: 1, FrameCounter: uint32(i),
 			},
 		}
 		psdu, err := mesh.NewFramer().BuildDataFrame(ctx, frag)
@@ -6143,7 +6143,7 @@ func TestRxDecryptionWithKeyRotation(t *testing.T) {
 		SecurityEnabled: true,
 		Security: mesh.SecurityMaterial{
 			KeyIdMode:    1,
-			KeyId:        uint8(oldSeq & 0x7F),
+			KeyId:        uint8(oldSeq&0x7F) + 1,
 			Key:          oldKey,
 			FrameCounter: 100,
 		},
